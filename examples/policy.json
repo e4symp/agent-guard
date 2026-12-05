@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "default_action": "deny",
+  "allow_tools": ["Read", "Glob", "Grep", "Write", "Edit"],
+  "allow_commands": ["ls", "cat", "echo", "pwd", "grep", "head", "tail", "wc", "git", "python3", "pytest", "make", "mkdir", "cp", "mv", "rm"],
+  "ask_commands": ["^git\\s+commit\\b"],
+  "deny_commands": ["\\bnpm\\s+publish\\b"],
+  "sensitive_paths": ["~/Library/Keychains", "*.tfstate"],
+  "read_only_paths": ["./LICENSE", "./.github", "./examples/policy.json"]
+}
