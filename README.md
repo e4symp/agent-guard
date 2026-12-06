@@ -58,7 +58,7 @@ Tool handling:
 | `Write`, `Edit`, `MultiEdit`, `NotebookEdit`, ... | sensitive paths **and** read-only locks |
 | anything else | all string arguments scanned for sensitive paths, then `allow_tools` / `default_action` |
 
-Claude Code `settings.json` example:
+Claude Code `settings.json` example (needs `pip install .` so `agent-guard` is on `PATH`; otherwise use `\"command\": \"PYTHONPATH=/abs/path/agent-guard/src python3 -m agent_guard --policy /abs/path/policy.json\"`; hooks usually do not inherit your shell's `PYTHONPATH`):
 
 ```json
 {"hooks": {"PreToolUse": [{"matcher": "*", "hooks": [
@@ -94,6 +94,13 @@ Built-in rules (always on, cannot be disabled by policy):
 
 - **Deny:** recursive delete of `/`, home, or system dirs; `mkfs`/`fdisk`/`diskutil erase`; `dd of=/dev/...`; fork bomb; shutdown; `git push` with `--force`/`-f`/`--force-with-lease`/`+ref`/`:ref`/`--delete`; any access to `~/.ssh`, `~/.aws`, `~/.config/gcloud`, `~/.azure`, `~/.kube`, `~/.gnupg`, `.env` / `.env.*` (not `.example`), `*.pem`, `*.key`, `id_rsa*` and friends (not `*.pub`), `.netrc`, `.npmrc`, `/etc/shadow`; piping into a shell; unresolvable command names (`$X ...`); writes to read-only paths; the policy file itself is always read-only.
 - **Ask:** other `git push`, `git reset --hard`, `git clean -f`, recursive `rm`, `sudo`, `ssh`/`scp`/`nc`, `curl` uploads, inline `python -c`/`node -e`, environment dumps, sourcing scripts.
+
+### Common pitfalls
+
+- **Use absolute policy paths in hooks.** A relative `--policy` resolves against the host's working directory, which is often not your project. A missing policy is a `deny` for every call (`policy_invalid`), so a wrong path blocks everything rather than allowing it.
+- **Relative `sensitive_paths` / `read_only_paths` (e.g. `./LICENSE`) resolve against the tool call's `cwd`** (the `cwd` field of the payload, else the hook process's directory). Use absolute or `~/` paths for locks that must hold regardless of where the agent runs.
+- **`--bash` is a dry run.** It evaluates one command and prints the decision; it never executes anything. Exit code `0` does not mean "allowed": read `permissionDecision` in the output.
+- **Test your policy before trusting it:** run a few `--bash` probes (an allowed command, an `ask` one, `rm -rf ~`) and confirm each decision.
 
 ## Threat model
 
