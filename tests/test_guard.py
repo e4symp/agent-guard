@@ -7,11 +7,12 @@ import unittest
 from pathlib import Path
 from unittest import mock
 
+from tests import ROOT  # Also bootstrap src/ for discovery with -s tests.
+
 from agent_guard import PolicyError, decide, decide_safe, from_dict, load
 from agent_guard.hook import main as hook_main
 from agent_guard.shellparse import ParseError, parse
 
-ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "policy.json"
 FAKE_HOME = "/home/tester"
 CWD = "/work/project"
@@ -277,6 +278,10 @@ class TestFailClosed(Base):
         with self.assertRaises(PolicyError):
             load(self._write('{"default_action": "allow", "allow_everything": true}'))
 
+    def test_duplicate_policy_fields_rejected(self):
+        with self.assertRaises(PolicyError):
+            load(self._write('{"trusted_download_hosts": [], "trusted_download_hosts": ["other.test"]}'))
+
     def test_bad_types_and_values_rejected(self):
         for bad in [[], {"default_action": "maybe"}, {"allow_commands": "ls"}, {"deny_commands": ["("]},
                     {"version": 2}, {"allow_tools": [1]}]:
@@ -332,7 +337,7 @@ class TestCLI(unittest.TestCase):
         e = {**os.environ, "PYTHONPATH": str(ROOT / "src"), "HOME": FAKE_HOME}
         e.pop("AGENT_GUARD_POLICY", None)
         e.update(env or {})
-        r = subprocess.run([sys.executable, "-m", "agent_guard", *args], input=stdin_text, text=True,
+        r = subprocess.run([sys.executable, "-B", "-m", "agent_guard", *args], input=stdin_text, text=True,
                            capture_output=True, cwd=ROOT, env=e, timeout=30)
         out = json.loads(r.stdout)["hookSpecificOutput"]
         return r.returncode, out

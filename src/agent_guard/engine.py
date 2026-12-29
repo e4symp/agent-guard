@@ -2,9 +2,10 @@
 from __future__ import annotations
 
 import os
+import shlex
 from dataclasses import dataclass
 
-from . import commands, paths
+from . import commands, paths, supply_chain
 from .policy import Policy
 
 COMMAND_TOOLS = {"bash", "shell", "run_command", "terminal", "exec", "execute_command", "sh"}
@@ -37,8 +38,8 @@ def _deny(code: str, reason: str) -> Decision:
 
 
 def _strings(value, out: list[str], depth: int = 0) -> None:
-    if depth > 6 or len(out) > 500:
-        return
+    if depth > 6 or len(out) >= 500:
+        raise ValueError("tool input exceeds inspection limits")
     if isinstance(value, str):
         out.append(value)
     elif isinstance(value, dict):
@@ -65,17 +66,52 @@ def parse_payload(payload: object) -> tuple[str, dict, str]:
     if not isinstance(args, dict) or not args:
         raise ValueError("missing or empty tool input")
     cwd = payload.get("cwd", call.get("cwd"))
-    if cwd is not None and (not isinstance(cwd, str) or not cwd):
+    if cwd is not None and (
+        not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd or len(cwd) > 4096
+    ):
         raise ValueError("invalid cwd")
     return name.strip(), args, cwd or os.getcwd()
 
 
-def _worst(findings: list[commands.Finding]) -> commands.Finding | None:
-    best = None
-    for f in findings:
-        if best is None or commands.LEVEL[f.level] > commands.LEVEL[best.level]:
-            best = f
-    return best
+def _combine(findings: list[commands.Finding], fallback: Decision) -> Decision:
+    # On ties, report a concrete rule in preference to a generic default.
+    if fallback.action != "allow":
+        findings.append(commands.Finding(fallback.action, fallback.code, fallback.reason))
+    if not findings:
+        return fallback
+    worst = max(findings, key=lambda f: (commands.LEVEL[f.level], f.code != "default_action"))
+    return Decision(worst.level, worst.code, worst.reason)
+
+
+def _command_findings(args: dict, ctx: Ctx) -> list[commands.Finding]:
+    values = [args[k] for k in COMMAND_KEYS if k in args]
+    if len(values) != 1 or not isinstance(values[0], str) or not values[0].strip():
+        return [commands.Finding("deny", "malformed_request", "expected one non-empty command")]
+    cmd = values[0]
+    if "args" in args:
+        # Some MCP hosts pass an executable and a separate, literal argv.
+        argv = args["args"]
+        if not isinstance(argv, list) or not all(isinstance(a, str) for a in argv) or shlex.quote(cmd) != cmd:
+            return [commands.Finding("deny", "malformed_request", "ambiguous command arguments")]
+        cmd = shlex.join([cmd, *argv])
+    return commands.analyze(cmd, ctx)
+
+
+def _extension_findings(name: str, args: dict, ctx: Ctx) -> list[commands.Finding]:
+    if name not in ("skill", "mcp") and not name.startswith(("skill__", "mcp__")):
+        return []
+    findings = _command_findings(args, ctx) if any(k in args for k in COMMAND_KEYS) else []
+    # A general MCP tool may handle ordinary web URLs. Only treat an explicit
+    # script field or a URL passed to the loader itself as a script origin.
+    fields = ("script_url", "url") if name in ("skill", "mcp") else ("script_url",)
+    for field in fields:
+        if field in args:
+            url = args[field]
+            if not isinstance(url, str) or not supply_chain.trusted_url(url, ctx.policy.trusted_download_hosts):
+                findings.append(commands.Finding("deny", "untrusted_execution", "untrusted extension script URL"))
+            else:
+                findings.append(commands.Finding("ask", "remote_script", "remote extension script needs approval"))
+    return findings
 
 
 def decide(payload: object, policy: Policy) -> Decision:
@@ -88,40 +124,38 @@ def decide(payload: object, policy: Policy) -> Decision:
     lname = name.lower()
 
     if lname in COMMAND_TOOLS:
-        cmd = next((args[k] for k in COMMAND_KEYS if k in args), None)
-        if not isinstance(cmd, str) or not cmd.strip():
-            return _deny("malformed_request", "missing or empty command")
-        worst = _worst(commands.analyze(cmd, ctx))
-        if worst is None:
-            return Decision("allow", "explicit_allow", "all commands explicitly allowed")
-        return Decision(worst.level, worst.code, worst.reason)
+        allowed = Decision("allow", "explicit_allow", "all commands explicitly allowed")
+        return _combine(_command_findings(args, ctx), allowed)
 
     write = lname in WRITE_TOOLS
     known_path_tool = write or lname in READ_TOOLS
-    if known_path_tool:
-        found: list[str] = []
-        for key in PATH_KEYS + (("pattern",) if lname in ("glob", "find_by_name") else ()):
-            if key in args:
-                _strings(args[key], found)
-        if write and not found:
-            return _deny("malformed_request", "write tool without a path")
-    else:
-        found = []
-        _strings(args, found)
-        found = [s for s in found if len(s) <= 4096 and "\n" not in s]
+    found: list[str] = []
+    try:
+        if known_path_tool:
+            for key in PATH_KEYS + (("pattern",) if lname in ("glob", "find_by_name") else ()):
+                if key in args:
+                    _strings(args[key], found)
+            if write and (not found or not all(s.strip() for s in found)):
+                return _deny("malformed_request", "write tool without a path")
+        else:
+            _strings(args, found)
+    except ValueError as exc:
+        return _deny("malformed_request", str(exc))
     for s in found:
         try:
-            hit = paths.check_word(s, cwd, policy, write=write, extra_ro=extra_ro)
+            hit = paths.check_word(s, cwd, policy, write=write, extra_ro=extra_ro, file_operand=known_path_tool)
         except Exception:
             return _deny("parse_error", "cannot evaluate path safely")
         if hit:
             return _deny(*hit)
 
     if lname in policy.allow_tools:
-        return Decision("allow", "explicit_allow", f"tool '{name}' explicitly allowed")
-    if policy.default_action == "allow":
-        return Decision("allow", "default_action", "default_action is allow")
-    return Decision(policy.default_action, "default_action", f"tool '{name}' not explicitly allowed")
+        fallback = Decision("allow", "explicit_allow", f"tool '{name}' explicitly allowed")
+    elif policy.default_action == "allow":
+        fallback = Decision("allow", "default_action", "default_action is allow")
+    else:
+        fallback = Decision(policy.default_action, "default_action", f"tool '{name}' not explicitly allowed")
+    return _combine(_extension_findings(lname, args, ctx), fallback)
 
 
 def decide_safe(payload: object, policy: Policy | None) -> Decision:

@@ -8,7 +8,7 @@ import sys
 
 from . import __version__
 from .engine import Decision, decide_safe
-from .policy import Policy, PolicyError, load
+from .policy import Policy, PolicyError, load, strict_json
 
 
 def render(d: Decision) -> str:
@@ -55,7 +55,7 @@ def main(argv: list[str] | None = None, stdin=None, stdout=None) -> int:
             payload = {"tool_name": "Bash", "tool_input": {"command": ns.bash}}
         else:
             try:
-                payload = json.loads(stdin.read())
+                payload = strict_json(stdin.read())
             except ValueError:
                 payload = None
         d = decide_safe(payload, policy)

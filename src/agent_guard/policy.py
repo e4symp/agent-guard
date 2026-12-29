@@ -8,6 +8,10 @@ from pathlib import Path
 
 ACTIONS = ("allow", "ask", "deny")
 MAX_POLICY_BYTES = 1_000_000
+_HOST = re.compile(
+    r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
+    r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I | re.ASCII
+)
 _LIST_FIELDS = (
     "allow_tools",
     "allow_commands",
@@ -15,12 +19,29 @@ _LIST_FIELDS = (
     "ask_commands",
     "sensitive_paths",
     "read_only_paths",
+    "trusted_download_hosts",
 )
-_KNOWN = {"version", "default_action", *_LIST_FIELDS}
+_KNOWN = {"version", "default_action", "restrict_to_cwd", *_LIST_FIELDS}
 
 
 class PolicyError(Exception):
     pass
+
+
+def strict_json(text: str) -> object:
+    """Reject duplicate keys before one spelling can silently replace another."""
+    def unique(pairs):
+        result = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("duplicate JSON key")
+            result[key] = value
+        return result
+
+    def invalid_number(_):
+        raise ValueError("invalid JSON number")
+
+    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_number)
 
 
 @dataclass(frozen=True)
@@ -33,6 +54,8 @@ class Policy:
     sensitive_paths: tuple = ()
     read_only_paths: tuple = ()
     source: str | None = field(default=None, compare=False)
+    trusted_download_hosts: frozenset[str] = frozenset()
+    restrict_to_cwd: bool = False
 
 
 def _str_list(data: dict, key: str) -> list[str]:
@@ -48,12 +71,17 @@ def from_dict(data: object, source: str | None = None) -> Policy:
     unknown = sorted(set(data) - _KNOWN)
     if unknown:
         raise PolicyError(f"unknown policy field(s): {', '.join(unknown)}")
-    if data.get("version", 1) != 1:
+    if type(data.get("version", 1)) is not int or data.get("version", 1) != 1:
         raise PolicyError("unsupported policy version")
     default = data.get("default_action", "deny")
     if default not in ACTIONS:
         raise PolicyError("'default_action' must be allow, ask or deny")
+    restrict = data.get("restrict_to_cwd", False)
+    if not isinstance(restrict, bool):
+        raise PolicyError("'restrict_to_cwd' must be a boolean")
     lists = {k: _str_list(data, k) for k in _LIST_FIELDS}
+    if any(not _HOST.fullmatch(h) for h in lists["trusted_download_hosts"]):
+        raise PolicyError("'trusted_download_hosts' requires exact DNS host names")
     for key in ("deny_commands", "ask_commands"):
         for pat in lists[key]:
             try:
@@ -68,6 +96,8 @@ def from_dict(data: object, source: str | None = None) -> Policy:
         ask_commands=tuple(re.compile(p, re.I) for p in lists["ask_commands"]),
         sensitive_paths=tuple(lists["sensitive_paths"]),
         read_only_paths=tuple(lists["read_only_paths"]),
+        trusted_download_hosts=frozenset(h.lower() for h in lists["trusted_download_hosts"]),
+        restrict_to_cwd=restrict,
         source=source,
     )
 
@@ -83,7 +113,7 @@ def load(path: str | Path) -> Policy:
     except (OSError, UnicodeDecodeError) as exc:
         raise PolicyError(f"cannot read policy: {type(exc).__name__}") from None
     try:
-        data = json.loads(text)
+        data = strict_json(text)
     except ValueError as exc:
         raise PolicyError(f"invalid JSON: {exc}") from None
     return from_dict(data, source=str(p.resolve()))

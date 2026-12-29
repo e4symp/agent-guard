@@ -2,9 +2,11 @@
   "version": 1,
   "default_action": "deny",
   "allow_tools": ["Read", "Glob", "Grep", "Write", "Edit"],
-  "allow_commands": ["ls", "cat", "echo", "pwd", "grep", "head", "tail", "wc", "git", "python3", "pytest", "make", "mkdir", "cp", "mv", "rm"],
+  "allow_commands": ["ls", "cat", "echo", "pwd", "grep", "head", "tail", "wc", "git", "python3", "pytest", "make", "mkdir", "cp", "mv", "rm", "npx", "uvx"],
+  "trusted_download_hosts": [],
+  "restrict_to_cwd": true,
   "ask_commands": ["^git\\s+commit\\b"],
-  "deny_commands": ["\\bnpm\\s+publish\\b"],
+  "deny_commands": ["\\bnpm\\s+publish\\b", "^npx\\s+(?:-y|--yes)\\b", "^python[0-9.]*\\s+.*git\\+https?://"],
   "sensitive_paths": ["~/Library/Keychains", "*.tfstate"],
   "read_only_paths": ["./LICENSE", "./.github", "./examples/policy.json"]
 }

@@ -5,12 +5,12 @@ import os
 import re
 from dataclasses import dataclass
 
-from . import paths
-from .shellparse import ParseError, Segment, parse
+from . import paths, supply_chain
+from .shellparse import MAX_DEPTH, ParseError, Segment, parse
 
 LEVEL = {"allow": 0, "ask": 1, "deny": 2}
 SHELLS = {"sh", "bash", "zsh", "dash", "ksh", "ash"}
-KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until", "time"}
+KEYWORDS = {"{", "}", "!", "if", "then", "else", "elif", "fi", "do", "done", "while", "until"}
 INTERPRETERS = {"python", "python3", "node", "nodejs", "deno", "bun", "ruby", "perl", "php", "osascript", "lua"}
 INLINE_FLAGS = {"-c", "-e", "-p", "-r", "--eval", "--command", "-pe", "-ne", "-E"}
 SYSTEM_DIRS = {
@@ -21,13 +21,13 @@ SYSTEM_DIRS = {
 WRITE_ALL = {"rm", "rmdir", "unlink", "mv", "tee", "touch", "truncate", "chmod", "chown",
              "chgrp", "mkdir", "shred", "patch"}  # fmt: skip
 WRITE_DEST = {"cp", "install", "ln", "rsync"}
+FILE_OPERANDS = WRITE_ALL | WRITE_DEST | {"cat", "ls", "head", "tail", "wc", "grep", "less", "more", "find"}
 SENS_TEXT = re.compile(
     r"\.ssh|\.aws|\.gnupg|\.kube|\.azure|gcloud|id_rsa|id_ed25519|id_ecdsa|\.env\b|"
     r"\.pem\b|\.netrc|\.npmrc|\.pypirc|git-credentials|/etc/shadow",
     re.I,
 )
 FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{")
-REDIRECT = re.compile(r"^(\d*)(>>|>\||>|<)(&?)(.*)$")
 
 
 @dataclass
@@ -52,9 +52,11 @@ def _is_root_like(target: str, cwd: str) -> bool:
     for suffix in ("/*", "/.*"):
         if t.endswith(suffix):
             t = t[: -len(suffix)] or "/"
-    p = paths.absolute(paths.expand(t), cwd)
     h = os.path.normpath(paths.home())
-    return p == "/" or p == h or p.lower() in SYSTEM_DIRS or h.startswith(p.rstrip("/") + "/")
+    return any(
+        p == "/" or p == h or p.lower() in SYSTEM_DIRS or h.startswith(p.rstrip("/") + "/")
+        for p in paths.variants(os.path.join(cwd, paths.expand(t)))
+    )
 
 
 def _flags(args: list[str]) -> list[str]:
@@ -65,47 +67,117 @@ def _short(args: list[str], letter: str) -> bool:
     return any(re.match(r"^-[A-Za-z]+$", a) and letter in a for a in args)
 
 
-def _strip_wrappers(words: list[str]) -> tuple[list[str], list[Finding]]:
-    """Remove env assignments, keywords and launcher wrappers (sudo, env, ...)."""
+_LAUNCHERS = {
+    "sudo": {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D", "--user", "--group"},
+    "doas": {"-u", "-C"},
+    "env": {"-u", "--unset", "-a", "--argv0"},
+    "xargs": {
+        "-I", "-n", "-P", "-d", "-L", "-s", "-E", "-a", "-J", "-R", "-S",
+        "--max-args", "--max-procs", "--delimiter", "--max-lines", "--max-chars", "--arg-file",
+    },
+    "nice": {"-n", "--adjustment"},
+    "ionice": {"-n", "-c"},
+    "timeout": {"-s", "-k", "--signal", "--kill-after"},
+    "exec": {"-a"},
+    "stdbuf": {"-i", "-o", "-e"},
+    "time": {"-o", "-f"},
+    "command": set(), "builtin": set(), "nohup": set(), "setsid": set(),
+    "caffeinate": {"-t", "-w"}, "busybox": set(),
+}
+
+
+def _takes_value(flag: str, options: set[str]) -> bool:
+    if flag.startswith("--"):
+        return flag in options
+    for end, letter in enumerate(flag[1:], 2):
+        if "-" + letter in options:
+            return end == len(flag)  # -rn 1 consumes a word, -rn1 does not.
+    return False
+
+
+def _strip_wrappers(words: list[str]) -> tuple[list[str], list[Finding], bool]:
+    """Return the effective argv and whether xargs can inject runtime data."""
     found: list[Finding] = []
-    words = list(words)
+    xargs = False
+    i = 0
     for _ in range(16):
-        while words and (words[0] in KEYWORDS or re.match(r"^[A-Za-z_]\w*=", words[0])):
-            words = words[1:]
-        if not words:
+        while i < len(words) and (words[i] in KEYWORDS or re.match(r"^[A-Za-z_]\w*=", words[i])):
+            i += 1
+        if i == len(words):
             break
-        name = os.path.basename(paths.expand(words[0])).lower()
-        rest = words[1:]
+        name = os.path.basename(paths.expand(words[i])).lower()
+        if name not in _LAUNCHERS:
+            break
         if name in ("sudo", "doas"):
             found.append(_ask("privilege_escalation", "privilege escalation needs approval"))
-            skip = {"-u", "-g", "-C", "-h", "-p", "-r", "-t", "-U", "-D"}
-            while rest and rest[0].startswith("-"):
-                rest = rest[2:] if rest[0] in skip else rest[1:]
-        elif name == "env":
-            while rest and (rest[0].startswith("-") or "=" in rest[0]):
-                rest = rest[2:] if rest[0] in ("-u", "-C", "-S") else rest[1:]
-            if not rest:
+        xargs |= name == "xargs"
+        i += 1
+        while i < len(words) and words[i].startswith("-"):
+            flag = words[i]
+            i += 1
+            if flag == "--":
+                break
+            if name == "env" and (
+                flag.startswith(("--split-string", "--chdir")) or re.match(r"^-[^-]*[SC]", flag)
+            ):
+                raise ParseError("unsupported env argument splitting or directory change")
+            if _takes_value(flag, _LAUNCHERS[name]):
+                if i == len(words):
+                    raise ParseError("missing wrapper option value")
+                i += 1
+        if name == "timeout":
+            if i == len(words):
+                raise ParseError("missing timeout duration")
+            i += 1
+        if name == "env":
+            while i < len(words) and "=" in words[i]:
+                i += 1
+            if i == len(words):
                 found.append(_ask("env_dump", "dumping environment may expose secrets"))
-        elif name in ("command", "builtin", "exec", "nohup", "setsid", "caffeinate", "stdbuf", "time"):
-            while rest and rest[0].startswith("-"):
-                rest = rest[1:]
-        elif name in ("nice", "ionice"):
-            while rest and rest[0].startswith("-"):
-                rest = rest[2:] if rest[0] in ("-n", "-c") else rest[1:]
-        elif name == "timeout":
-            while rest and rest[0].startswith("-"):
-                rest = rest[2:] if rest[0] in ("-s", "-k") else rest[1:]
-            rest = rest[1:]
-        elif name == "xargs":
-            while rest and rest[0].startswith("-"):
-                rest = rest[2:] if rest[0] in ("-I", "-n", "-P", "-d", "-L", "-s", "-E") else rest[1:]
-        else:
-            return words, found
-        words = rest
-    return words, found
+        if name == "xargs" and i == len(words):
+            found.append(_ask("xargs_input", "xargs may inject runtime arguments"))
+    else:
+        raise ParseError("too many command wrappers")
+    return words[i:], found, xargs
 
 
-def _git(args: list[str]) -> list[Finding]:
+def _download_targets(name: str, args: list[str]):
+    """Find output filenames in short, combined and long options."""
+    short, long = (("o", ("--output", "--output-dir")) if name == "curl"
+                   else ("OP", ("--output-document", "--directory-prefix")))
+    it = iter(args)
+    for arg in it:
+        if arg == "--":
+            break
+        if arg.partition("=")[0] in long and "=" in arg:
+            yield arg.partition("=")[2]
+        elif arg in long:
+            yield next(it, "")
+        elif arg.startswith("-") and not arg.startswith("--"):
+            for index, letter in enumerate(arg):
+                if letter in short:
+                    yield arg[index + 1 :] or next(it, "")
+                    break
+
+
+def _shell_code(args: list[str]) -> str | None:
+    i = 0
+    while i < len(args):
+        flag = args[i]
+        if flag in ("-", "--") or not flag.startswith(("-", "+")):
+            break
+        if flag in ("-o", "+o", "-O", "+O", "--rcfile", "--init-file"):
+            i += 2
+            continue
+        if re.fullmatch(r"-[A-Za-z]*c[A-Za-z]*", flag):
+            if i + 1 == len(args):
+                raise ParseError("missing shell command string")
+            return args[i + 1]
+        i += 1
+    return None
+
+
+def _git(args: list[str], chain: supply_chain.Chain, hosts: frozenset[str]) -> list[Finding]:
     i, sub = 0, None
     while i < len(args):
         a = args[i]
@@ -120,7 +192,10 @@ def _git(args: list[str]) -> list[Finding]:
         return []
     rest = args[i + 1 :]
     out: list[Finding] = []
-    if sub == "push":
+    if sub == "clone":
+        chain.clone(rest if i == 0 else [], hosts)
+        out.append(_ask("remote_download", "review the clone source and destination"))
+    elif sub == "push":
         force = any(
             a in ("--force", "--mirror", "--delete", "--force-if-includes")
             or a.startswith("--force-with-lease")
@@ -145,48 +220,49 @@ def _git(args: list[str]) -> list[Finding]:
     return out
 
 
-def _analyze_segment(seg: Segment, ctx, depth: int) -> tuple[str | None, list[Finding]]:
+def _analyze_segment(
+    seg: Segment, ctx, depth: int, chain: supply_chain.Chain,
+) -> tuple[str | None, list[Finding]]:
     policy, cwd = ctx.policy, ctx.cwd
-    words, found = _strip_wrappers(seg.words)
-    if not words:
-        return None, found
-
-    # redirects: collect targets, remove from argv
-    argv: list[str] = []
-    redirects: list[tuple[str, str]] = []
-    i = 0
-    while i < len(words):
-        m = REDIRECT.match(words[i])
-        if m and not m.group(3):
-            target = m.group(4)
-            if not target and i + 1 < len(words):
-                i += 1
-                target = words[i]
-            redirects.append((m.group(2), target))
-        elif not m:
-            argv.append(words[i])
-        i += 1
-    if not argv:
-        argv = words[:1]
-
-    name_raw = paths.expand(argv[0])
-    if "$" in name_raw or "`" in name_raw:
-        return None, found + [_deny("dynamic_command", "command name cannot be resolved statically")]
+    if seg.piped and seg.words and seg.words[0] in ("if", "while", "until", "for", "case"):
+        raise ParseError("unsupported conditional pipeline")
+    argv, found, xargs = _strip_wrappers(seg.words)
+    name_raw = paths.expand(argv[0]) if argv else ""
     name = os.path.basename(name_raw).lower()
+    first_arg = len(seg.words) - len(argv) + 1
+    for index, word in enumerate(seg.words):
+        operand = name in FILE_OPERANDS and index >= first_arg
+        hit = paths.check_word(word, cwd, policy, file_operand=operand)
+        if hit:
+            found.append(_deny(*hit))
+    for op, target in seg.redirects:
+        write = op not in ("<", "<&")
+        hit = paths.check_word(target, cwd, policy, write=write, extra_ro=ctx.extra_ro, file_operand=True)
+        if hit:
+            found.append(_deny(*hit))
+        if write and re.match(r"^/dev/(sd|hd|nvme|disk|rdisk)", paths.expand(target)):
+            found.append(_deny("raw_device_write", "redirect to raw block device"))
+
+    if not argv:
+        return None, found
+    if not name_raw or any(c in name_raw for c in "$`*?[{}()"):
+        return None, found + [_deny("dynamic_command", "command name cannot be resolved statically")]
     args = argv[1:]
     norm = " ".join([name] + args)
 
-    for op, target in redirects:
-        hit = paths.check_word(target, cwd, policy, write=op != "<", extra_ro=ctx.extra_ro)
-        if hit:
-            found.append(_deny(*hit))
-        if op != "<" and re.match(r"^/dev/(sd|hd|nvme|disk|rdisk)", paths.expand(target)):
-            found.append(_deny("raw_device_write", "redirect to raw block device"))
+    interpreter = name in INTERPRETERS or bool(supply_chain.PYTHON.fullmatch(name))
+    shell = name in SHELLS or name in ("eval", "source", ".")
+    if shell or interpreter:
+        if seg.piped or xargs:
+            found.append(_deny("pipe_to_shell", "piping data into a shell or interpreter"))
+        if seg.process_input or any(op in ("<", "<&", "<>") for op, _ in seg.redirects):
+            found.append(_deny("redirect_to_shell", "redirected or substituted interpreter input"))
+        if any("$(...)" in a for a in args):
+            found.append(_deny("dynamic_code", "interpreter input contains a command substitution"))
 
-    for w in args:
-        hit = paths.check_word(w, cwd, policy)
-        if hit:
-            found.append(_deny(*hit))
+    review = chain.observe(name_raw, name, args, policy.trusted_download_hosts, interpreter=interpreter)
+    if review:
+        found.append(_ask(*review))
 
     # --- write-lock checks (read-only paths) ---
     if name in WRITE_ALL or name in WRITE_DEST or (
@@ -194,13 +270,17 @@ def _analyze_segment(seg: Segment, ctx, depth: int) -> tuple[str | None, list[Fi
     ):
         targets = [a for a in args if not a.startswith("-")]
         if name in WRITE_DEST:
+            targets = targets[-1:]
             for k, a in enumerate(args):
                 if a in ("-t", "--target-directory") and k + 1 < len(args):
-                    targets = [args[k + 1]] + targets[-1:]
-            targets = targets[-1:] if "-t" not in args else targets
+                    targets.append(args[k + 1])
+                elif a.startswith("--target-directory="):
+                    targets.append(a.split("=", 1)[1])
+                elif a.startswith("-t") and len(a) > 2:
+                    targets.append(a[2:])
         for t in targets:
             hit = paths.check_word(t, cwd, policy, write=True, extra_ro=ctx.extra_ro)
-            if hit and hit[0] == "read_only_path":
+            if hit:
                 found.append(_deny(*hit))
     if name == "dd":
         for a in args:
@@ -242,35 +322,34 @@ def _analyze_segment(seg: Segment, ctx, depth: int) -> tuple[str | None, list[Fi
             else:
                 found.append(_ask("recursive_delete", "find -delete needs approval"))
     elif name == "git":
-        found.extend(_git(args))
+        found.extend(_git(args, chain, policy.trusted_download_hosts))
     elif name in ("curl", "wget"):
+        for target in _download_targets(name, args):
+            if not target:
+                raise ParseError("missing download output filename")
+            hit = paths.check_word(target, cwd, policy, write=True, extra_ro=ctx.extra_ro)
+            if hit:
+                found.append(_deny(*hit))
         if any(re.match(r"^(-d|-F|-T|--data.*|--form.*|--upload-file|--post-.*|-X)$", a) or re.match(r"^-[dFT]", a) for a in args):
             found.append(_ask("network_upload", "outbound upload needs approval"))
     elif name in ("nc", "ncat", "netcat", "socat", "telnet", "scp", "sftp", "rsync", "ftp", "ssh"):
         found.append(_ask("network_transfer", "network transfer/login needs approval"))
     elif name in ("printenv", "set") and not args:
         found.append(_ask("env_dump", "dumping environment may expose secrets"))
-    elif name in ("eval",):
-        found.extend(analyze(" ".join(args), ctx, depth + 1))
+    elif name == "eval":
+        found.extend(_analyze(" ".join(args), ctx, depth + 1, chain))
     elif name in ("source", "."):
         found.append(_ask("opaque_script", "sourcing a script cannot be analysed"))
     elif name in SHELLS:
-        code = None
-        for k, a in enumerate(args):
-            if re.match(r"^-[A-Za-z]*c[A-Za-z]*$", a) and k + 1 < len(args):
-                code = args[k + 1]
-                break
+        code = _shell_code(args)
         if code is not None:
-            found.extend(analyze(code, ctx, depth + 1))
-        elif seg.piped:
-            found.append(_deny("pipe_to_shell", "piping data into a shell interpreter"))
+            found.extend(_analyze(code, ctx, depth + 1, chain))
         else:
+            chain.launched = True
             found.append(_ask("opaque_script", "shell script cannot be analysed"))
-    elif name in INTERPRETERS or re.match(r"^python[\d.]+$", name):
+    elif interpreter:
         inline = [a for a in args if a in INLINE_FLAGS or re.match(r"^-[A-Za-z]*[ce]$", a)]
-        if seg.piped and not [a for a in args if not a.startswith("-")] and not inline:
-            found.append(_deny("pipe_to_shell", "piping data into an interpreter"))
-        elif inline:
+        if inline:
             blob = " ".join(args)
             if SENS_TEXT.search(blob):
                 found.append(_deny("sensitive_path", "inline code references credential paths"))
@@ -283,11 +362,22 @@ def _analyze_segment(seg: Segment, ctx, depth: int) -> tuple[str | None, list[Fi
     for rx in policy.ask_commands:
         if rx.search(norm):
             found.append(_ask("policy_ask_rule", f"matched ask rule: {rx.pattern}"))
+    if xargs:
+        found.append(_ask("xargs_input", "xargs may inject runtime arguments"))
     return name, found
 
 
 def analyze(command: str, ctx, depth: int = 0) -> list[Finding]:
-    if depth > 8:
+    chain = supply_chain.Chain()
+    findings = _analyze(command, ctx, depth, chain)
+    blocked = chain.blocked()
+    if blocked:
+        findings.append(_deny(*blocked))
+    return findings
+
+
+def _analyze(command: str, ctx, depth: int, chain: supply_chain.Chain) -> list[Finding]:
+    if depth > MAX_DEPTH:
         return [_deny("parse_error", "command nesting too deep")]
     if not command.strip():
         return [_deny("empty_command", "empty command")]
@@ -303,12 +393,14 @@ def analyze(command: str, ctx, depth: int = 0) -> list[Finding]:
     findings: list[Finding] = []
     for seg in segments:
         try:
-            name, found = _analyze_segment(seg, ctx, depth)
+            name, found = _analyze_segment(seg, ctx, depth, chain)
         except ParseError as exc:
             return [_deny("parse_error", f"cannot parse command safely: {exc}")]
         findings.extend(found)
         if name is None:
             continue
+        if name in ("cd", "pushd", "popd") and (depth or len(segments) > 1):
+            return [_deny("parse_error", "cannot track working directory changes across commands")]
         if name in policy.allow_commands or policy.default_action == "allow":
             continue
         findings.append(

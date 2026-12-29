@@ -20,6 +20,7 @@ ENV_SAFE_SUFFIXES = (".example", ".sample", ".template", ".dist")
 # Concrete names used to test whether a shell glob could hit a secret.
 _CONCRETE = sorted(SENS_COMPONENTS | SENS_NAMES | {".env", "id_rsa", "id_ed25519", "id_ecdsa"})
 _GLOB_CHARS = re.compile(r"[*?\[]")
+MAX_GLOB_MATCHES = 200
 
 
 def home() -> str:
@@ -40,14 +41,23 @@ def brace_expand(word: str) -> list[str]:
 
 def expand(word: str) -> str:
     h = home()
-    word = word.replace("${HOME}", h).replace("$HOME", h)
+    word = re.sub(r"\$HOME(?!\w)", lambda _: h, word.replace("${HOME}", h))
     if word.startswith("~"):
         word = os.path.expanduser(word)
     return word
 
 
-def absolute(path: str, cwd: str) -> str:
-    return os.path.normpath(os.path.join(cwd, path))
+def variants(raw: str) -> set[str]:
+    # A symlink followed by ".." changes the parent the kernel will visit.
+    # Passing normpath(raw) to realpath first would discard that information.
+    try:
+        physical = os.path.realpath(raw, strict=True)
+    except FileNotFoundError:
+        # New output paths may not exist yet. Resolve their existing parents.
+        physical = os.path.realpath(raw)
+    except (OSError, ValueError) as exc:
+        raise ParseError("cannot resolve path safely") from exc
+    return {os.path.normpath(raw), physical}
 
 
 def candidates(word: str) -> set[str]:
@@ -60,7 +70,7 @@ def candidates(word: str) -> set[str]:
         out.add(c)
         if ":" in c:
             out.update(x for x in c.split(":") if x)
-    return {c for c in out if c and len(c) <= 4096 and "\n" not in c}
+    return {c for c in out if c}
 
 
 def is_sensitive(path: str, extra=(), cwd: str = "/") -> bool:
@@ -87,9 +97,10 @@ def is_sensitive(path: str, extra=(), cwd: str = "/") -> bool:
 def match_patterns(path: str, patterns, cwd: str) -> bool:
     p = path.lower()
     for pat in patterns:
-        q = absolute(expand(pat), cwd).lower()
-        if p == q or p.startswith(q.rstrip("/") + "/") or fnmatchcase(p, q):
-            return True
+        for variant in variants(os.path.join(cwd, expand(pat))):
+            q = variant.lower()
+            if p == q or p.startswith(q.rstrip("/") + "/") or fnmatchcase(p, q):
+                return True
     return False
 
 
@@ -105,21 +116,39 @@ def glob_may_hit_secret(pattern: str) -> bool:
     return False
 
 
-def check_word(word: str, cwd: str, policy, write: bool = False, extra_ro=()):
+def check_word(word: str, cwd: str, policy, write: bool = False, extra_ro=(), *, file_operand=False):
     """Return a (code, message) deny tuple if `word` touches a protected path."""
+    if len(word) > 4096 or "\x00" in word:
+        raise ParseError("unsafe path length or character")
     ro = tuple(policy.read_only_paths) + tuple(extra_ro)
+    roots = variants(cwd) if policy.restrict_to_cwd and (write or file_operand) else set()
+
+    def inspect(raw_path: str):
+        for p in sorted(variants(raw_path)):
+            if is_sensitive(p, policy.sensitive_paths, cwd):
+                return ("sensitive_path", "access to credential/secret path blocked")
+            if write and ro and match_patterns(p, ro, cwd):
+                return ("read_only_path", "path is locked read-only")
+            if roots and not any(os.path.commonpath([p, root]) == root for root in roots):
+                return ("path_escape", "file operand leaves the working directory")
+        return None
+
     for raw in brace_expand(word):
-        for cand in candidates(raw):
+        for cand in sorted(candidates(raw)):
             exp = expand(cand)
-            paths = [absolute(exp, cwd)]
+            if (write or roots) and "$" in exp:
+                raise ParseError("cannot resolve dynamic path")
+            # Reject a protected or out-of-scope pattern before listing its directory.
+            hit = inspect(os.path.join(cwd, exp))
+            if hit:
+                return hit
             if _GLOB_CHARS.search(exp):
                 if glob_may_hit_secret(exp):
                     return ("sensitive_path", "glob may match a credential path")
-                paths += [absolute(g, cwd) for g in glob.glob(exp)[:200]]
-            paths += [os.path.realpath(p) for p in paths]
-            for p in paths:
-                if is_sensitive(p, policy.sensitive_paths, cwd):
-                    return ("sensitive_path", "access to credential/secret path blocked")
-                if write and ro and match_patterns(p, ro, cwd):
-                    return ("read_only_path", "path is locked read-only")
+                for index, match in enumerate(glob.iglob(exp, root_dir=cwd)):
+                    if index >= MAX_GLOB_MATCHES:
+                        raise ParseError("too many glob matches")
+                    hit = inspect(os.path.join(cwd, match))
+                    if hit:
+                        return hit
     return None
