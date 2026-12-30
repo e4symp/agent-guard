@@ -2,20 +2,25 @@
 from __future__ import annotations
 
 import os
+import re
 import shlex
 from dataclasses import dataclass
 
 from . import commands, paths, supply_chain
 from .policy import Policy, validate_json
 
-COMMAND_TOOLS = {"bash", "shell", "run_command", "terminal", "exec", "execute_command", "sh"}
+COMMAND_TOOLS = {"bash", "shell", "run_command", "terminal", "exec", "exec_command", "execute_command", "sh"}
 COMMAND_KEYS = ("command", "cmd", "CommandLine")
 READ_TOOLS = {"read", "read_file", "view", "view_file", "ls", "list_directory", "glob", "grep",
               "notebookread", "list_dir", "find_by_name", "grep_search"}  # fmt: skip
 WRITE_TOOLS = {"write", "edit", "multiedit", "notebookedit", "write_file", "edit_file",
-               "create_file", "replace_file_content", "write_to_file"}  # fmt: skip
-PATH_KEYS = ("file_path", "path", "filePath", "notebook_path", "AbsolutePath", "TargetFile",
+               "create_file", "replace_file_content", "write_to_file", "apply_patch"}  # fmt: skip
+PATH_KEYS = ("file_path", "path", "Path", "filePath", "notebook_path", "AbsolutePath", "TargetFile",
              "file", "filename", "directory", "SearchPath", "DirectoryPath", "paths")  # fmt: skip
+PATCH_KEYS = ("patch", "input", "diff", "command")
+MAX_PATCH_PATHS = 500
+_CODEX_HDR = re.compile(r"^\*\*\* (?:Add File|Update File|Delete File|Move to):(.*)")
+_UNIFIED_HDR = re.compile(r"^(?:---|\+\+\+) ([^\t\r\n]+)")
 MAX_NAME = 200
 _CALL_KEYS = ("toolCall", "tool_call")
 _NAME_KEYS = ("tool_name", "name", "tool")
@@ -131,6 +136,44 @@ def _extension_findings(name: str, args: dict, ctx: Ctx) -> list[commands.Findin
     return findings
 
 
+def _extract_patch_paths(args: dict) -> list[str]:
+    values = [args[k] for k in PATCH_KEYS if k in args]
+    if len(values) != 1 or not isinstance(values[0], str) or not values[0].strip():
+        raise ValueError("expected one non-empty patch field")
+    extracted: list[str] = []
+    seen: set[str] = set()
+    for line in values[0].splitlines():
+        m_codex = _CODEX_HDR.match(line)
+        if m_codex:
+            raw = m_codex.group(1).strip()
+            if not raw:
+                raise ValueError("empty patch header path")
+        else:
+            m_uni = _UNIFIED_HDR.match(line)
+            if not m_uni:
+                continue
+            raw = m_uni.group(1).strip()
+            if raw == "/dev/null":
+                continue
+            if raw.startswith('"') and raw.endswith('"') and len(raw) >= 2:
+                inner = raw[1:-1]
+                if "\\" in inner:
+                    raise ValueError("unsupported quoted patch path")
+                raw = inner
+            if raw.startswith(("a/", "b/")):
+                raw = raw[2:]
+            if not raw:
+                raise ValueError("empty patch header path")
+        if raw not in seen:
+            seen.add(raw)
+            extracted.append(raw)
+            if len(extracted) > MAX_PATCH_PATHS:
+                raise ValueError("patch exceeds inspection limits")
+    if not extracted:
+        raise ValueError("apply_patch without file headers")
+    return extracted
+
+
 def decide(payload: object, policy: Policy) -> Decision:
     try:
         name, args, cwd = parse_payload(payload)
@@ -148,6 +191,8 @@ def decide(payload: object, policy: Policy) -> Decision:
     known_path_tool = write or lname in READ_TOOLS
     found: list[str] = []
     try:
+        if lname == "apply_patch":
+            found.extend(_extract_patch_paths(args))
         if known_path_tool:
             for key in PATH_KEYS + (("pattern",) if lname in ("glob", "find_by_name") else ()):
                 if key not in args:

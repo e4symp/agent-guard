@@ -27,6 +27,9 @@ _LIST_FIELDS = (
     "trusted_download_hosts",
 )
 _KNOWN = {"version", "default_action", "restrict_to_cwd", *_LIST_FIELDS}
+_ASK_PREFIX = re.compile(
+    r"^(?:\(\?[a-z]+\))*\^(?:\(\?[a-z]+\))*([A-Za-z0-9._-]+)(?=\\s|\\b|\(\?:\\s|\s|$)"
+)
 
 
 class PolicyError(Exception):
@@ -178,3 +181,33 @@ def load(path: str | Path) -> Policy:
     except ValueError as exc:
         raise PolicyError(f"invalid JSON: {exc}") from None
     return from_dict(data, source=str(p.resolve()))
+
+
+def lint(policy: Policy) -> dict:
+    """Return a compact JSON-serializable summary and rule-shadowing warnings."""
+    warnings: list[dict[str, str]] = []
+    if policy.default_action == "deny":
+        for rx in policy.ask_commands:
+            m = _ASK_PREFIX.match(rx.pattern)
+            if m and m.group(1).lower() not in policy.allow_commands:
+                cmd = m.group(1)
+                warnings.append({
+                    "pattern": rx.pattern,
+                    "command": cmd,
+                    "reason": f"ask_commands rule for '{cmd}' is shadowed by default_action 'deny'",
+                })
+    return {
+        "ok": True,
+        "version": 1,
+        "policy": policy.source,
+        "default_action": policy.default_action,
+        "allow_tools": len(policy.allow_tools),
+        "allow_commands": len(policy.allow_commands),
+        "deny_commands": len(policy.deny_commands),
+        "ask_commands": len(policy.ask_commands),
+        "trusted_download_hosts": len(policy.trusted_download_hosts),
+        "sensitive_paths": len(policy.sensitive_paths),
+        "read_only_paths": len(policy.read_only_paths),
+        "restrict_to_cwd": policy.restrict_to_cwd,
+        "warnings": warnings,
+    }

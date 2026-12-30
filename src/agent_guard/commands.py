@@ -28,6 +28,203 @@ SENS_TEXT = re.compile(
     re.I,
 )
 FORK_BOMB = re.compile(r":\s*\(\s*\)\s*\{")
+_GIT_EXEC_KEYS = {
+    "core.fsmonitor", "core.sshcommand", "core.pager", "core.editor",
+    "core.askpass", "core.hookspath", "core.gitproxy",
+    "core.alternaterefscommand", "diff.external",
+}
+_GIT_DIR_FLAGS = ("-C", "--git-dir", "--work-tree")
+_MAKE_PATH_SHORT = "Cf"
+_MAKE_PATH_LONG = ("--directory", "--file", "--makefile")
+_PY_VAL_FLAGS = {"-X", "-W", "--check-hash-based-pycs"}
+_NODE_VAL_FLAGS = {"--input-type", "--conditions"}
+_NODE_PATH_FLAGS = {"-r", "--require", "--import", "--loader", "--experimental-loader", "--env-file"}
+_PYTEST_VAL_FLAGS = {
+    "-k", "-m", "-o", "-W", "-p", "-n", "-s", "--maxfail", "--tb", "--override-ini",
+    "--deselect", "--cov", "--cov-report", "--log-level", "--capture", "--color",
+    "--asyncio-mode", "--markers",
+}
+_PYTEST_PATH_FLAGS = {"-c", "--rootdir", "--confcutdir", "--ignore", "--ignore-glob", "--basetemp", "--junitxml"}
+
+
+def _is_git_exec_config(key: str) -> bool:
+    k = key.lower()
+    parts = k.split(".")
+    if k in _GIT_EXEC_KEYS or parts[0] in ("alias", "filter", "protocol", "pager", "include", "includeif"):
+        return True
+    if parts[0] == "credential" and parts[-1] == "helper":
+        return True
+    if parts[0] == "diff" and parts[-1] in ("textconv", "command"):
+        return True
+    if parts[0] in ("gpg", "man") and parts[-1] in ("program", "cmd"):
+        return True
+    if parts[0] in ("sequence", "mergetool", "difftool") and parts[-1] in ("editor", "cmd"):
+        return True
+    return parts[0] == "interactive" and parts[-1] == "difffilter"
+
+
+def _consume_value(args: list[str], i: int, prefix_len: int) -> tuple[str, int]:
+    arg = args[i]
+    if len(arg) > prefix_len:
+        return arg[prefix_len:], i + 1
+    if i + 1 >= len(args):
+        raise ParseError("missing option value")
+    return args[i + 1], i + 2
+
+
+def _git_globals(args: list[str]) -> tuple[list[str], list[str], list[Finding], str | None, list[str]]:
+    dirs: list[str] = []
+    configs: list[str] = []
+    out: list[Finding] = []
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if "$" in a:
+            raise ParseError("cannot resolve git subcommand")
+        if a == "--exec-path" or a.startswith("--exec-path="):
+            out.append(_deny("untrusted_execution", "git --exec-path override is blocked"))
+            i += 1
+        elif a == "--config-env" or a.startswith("--config-env="):
+            out.append(_deny("untrusted_execution", "git --config-env override is blocked"))
+            i += 2 if a == "--config-env" else 1
+        elif a.startswith("-c"):
+            spec, i = _consume_value(args, i, 2)
+            configs.append(spec)
+        elif a in _GIT_DIR_FLAGS or a.startswith(("-C", "--git-dir=", "--work-tree=")):
+            if a.startswith("--"):
+                val, i = _consume_value(args, i, len(a.split("=", 1)[0]) + 1 if "=" in a else len(a))
+            else:
+                val, i = _consume_value(args, i, 2)
+            dirs.append(val)
+        elif a == "--namespace":
+            _, i = _consume_value(args, i, len(a))
+        elif a.startswith("-"):
+            i += 1
+        else:
+            return dirs, configs, out, a.lower(), args[i + 1 :]
+    return dirs, configs, out, None, []
+
+
+def _file_operand_args(name: str, args: list[str]) -> list[str]:
+    out: list[str] = []
+    if name == "git":
+        dirs, _, _, _, _ = _git_globals(args)
+        return dirs
+    if name == "make":
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                break
+            long_name = a.split("=", 1)[0]
+            if long_name in _MAKE_PATH_LONG:
+                val, i = _consume_value(args, i, len(long_name) + 1 if "=" in a else len(a))
+                out.append(val)
+            elif a.startswith("-") and not a.startswith("--"):
+                j = 1
+                while j < len(a):
+                    if a[j] in _MAKE_PATH_SHORT:
+                        if j + 1 < len(a):
+                            out.append(a[j + 1 :])
+                            i += 1
+                        else:
+                            val, i = _consume_value(args, i, len(a))
+                            out.append(val)
+                        break
+                    j += 1
+                else:
+                    i += 1
+            else:
+                i += 1
+        return out
+    if supply_chain.PYTHON.fullmatch(name):
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                if i + 1 < len(args) and args[i + 1] != "-":
+                    out.append(args[i + 1])
+                break
+            if a == "-":
+                break
+            if a in _PY_VAL_FLAGS:
+                i += 2
+                continue
+            if re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]*c.*", a):
+                break
+            m = re.fullmatch(r"-[bBdEhiIOPqRsSuvVx]*m(.*)", a)
+            if m:
+                rest = args[i + 1 :]
+                mod = m[1] or (rest.pop(0) if rest else "")
+                if mod.lower().removesuffix(".__main__") == "pytest":
+                    out.extend(_file_operand_args("pytest", rest))
+                break
+            if a.startswith("-"):
+                i += 1
+                continue
+            out.append(a)
+            break
+        return out
+    if name in ("node", "nodejs"):
+        i = 0
+        while i < len(args):
+            a = args[i]
+            if a == "--":
+                if i + 1 < len(args) and args[i + 1] != "-":
+                    out.append(args[i + 1])
+                break
+            if a == "-":
+                break
+            opt = a.split("=", 1)[0]
+            if opt in _NODE_PATH_FLAGS:
+                val, i = _consume_value(args, i, len(opt) + 1 if "=" in a else len(a))
+                out.append(val)
+                continue
+            if a.startswith("-r") and len(a) > 2:
+                out.append(a[2:])
+                i += 1
+                continue
+            if opt in _NODE_VAL_FLAGS:
+                i += 1 if "=" in a else 2
+                continue
+            if a in ("--eval", "--print") or a.startswith(("--eval=", "--print=")):
+                break
+            if re.fullmatch(r"-[A-Za-z]*[ep].*", a):
+                break
+            if a.startswith("-"):
+                i += 1
+                continue
+            out.append(a)
+            break
+        return out
+    if name == "pytest":
+        i = 0
+        after_dd = False
+        while i < len(args):
+            a = args[i]
+            if not after_dd and a == "--":
+                after_dd = True
+                i += 1
+                continue
+            if not after_dd and a.startswith("-"):
+                opt = a.split("=", 1)[0]
+                if opt in _PYTEST_PATH_FLAGS:
+                    val, i = _consume_value(args, i, len(opt) + 1 if "=" in a else len(a))
+                    out.append(val)
+                    continue
+                if a.startswith("-c") and len(a) > 2:
+                    out.append(a[2:])
+                    i += 1
+                    continue
+                if opt in _PYTEST_VAL_FLAGS:
+                    i += 1 if "=" in a else 2
+                    continue
+                i += 1
+                continue
+            out.append(a)
+            i += 1
+        return out
+    return out
 
 
 @dataclass
@@ -182,24 +379,18 @@ def _shell_code(args: list[str]) -> str | None:
 
 
 def _git(args: list[str], chain: supply_chain.Chain, hosts: frozenset[str]) -> list[Finding]:
-    i, sub = 0, None
-    while i < len(args):
-        a = args[i]
-        if "$" in a:
-            raise ParseError("cannot resolve git subcommand")
-        if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"):
-            i += 2
-        elif a.startswith("-"):
-            i += 1
-        else:
-            sub = a.lower()
-            break
+    _, configs, out, sub, rest = _git_globals(args)
+    for spec in configs:
+        key, sep, _ = spec.partition("=")
+        if not sep or not key or any(ch.isspace() or ch == "$" for ch in key):
+            raise ParseError("invalid git -c config")
+        if _is_git_exec_config(key):
+            out.append(_deny("untrusted_execution", f"git -c '{key}' override is blocked"))
     if sub is None:
-        return []
-    rest = args[i + 1 :]
-    out: list[Finding] = []
+        return out
     if sub == "clone":
-        chain.clone(rest if i == 0 else [], hosts)
+        has_globals = bool(configs or args[: len(args) - len(rest) - 1])
+        chain.clone([] if has_globals else rest, hosts)
         out.append(_ask("remote_download", "review the clone source and destination"))
     elif sub == "push":
         force = any(
@@ -254,6 +445,10 @@ def _analyze_segment(
     if not name_raw or any(c in name_raw for c in "$`*?[{}()"):
         return None, found + [_deny("dynamic_command", "command name cannot be resolved statically")]
     args = argv[1:]
+    for p in _file_operand_args(name, args):
+        hit = paths.check_word(p, cwd, policy, file_operand=True)
+        if hit:
+            found.append(_deny(*hit))
     if name in ("export", "unset") and any(a.split("=", 1)[0] == "HOME" for a in args):
         raise ParseError("cannot track HOME reassignment")
     norm = " ".join([name] + args)
