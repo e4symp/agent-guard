@@ -52,10 +52,10 @@ def _is_root_like(target: str, cwd: str) -> bool:
     for suffix in ("/*", "/.*"):
         if t.endswith(suffix):
             t = t[: -len(suffix)] or "/"
-    h = os.path.normpath(paths.home())
+    homes = {paths.path_key(h) for h in paths.variants(paths.home())}
     return any(
-        p == "/" or p == h or p.lower() in SYSTEM_DIRS or h.startswith(p.rstrip("/") + "/")
-        for p in paths.variants(os.path.join(cwd, paths.expand(t)))
+        p == "/" or p in SYSTEM_DIRS or any(p == h or h.startswith(p.rstrip("/") + "/") for h in homes)
+        for p in map(paths.path_key, paths.variants(os.path.join(cwd, paths.expand(t))))
     )
 
 
@@ -102,6 +102,8 @@ def _strip_wrappers(words: list[str]) -> tuple[list[str], list[Finding], bool]:
     i = 0
     for _ in range(16):
         while i < len(words) and (words[i] in KEYWORDS or re.match(r"^[A-Za-z_]\w*=", words[i])):
+            if words[i].startswith("HOME="):
+                raise ParseError("cannot track HOME reassignment")
             i += 1
         if i == len(words):
             break
@@ -131,6 +133,8 @@ def _strip_wrappers(words: list[str]) -> tuple[list[str], list[Finding], bool]:
             i += 1
         if name == "env":
             while i < len(words) and "=" in words[i]:
+                if words[i].startswith("HOME="):
+                    raise ParseError("cannot track HOME reassignment")
                 i += 1
             if i == len(words):
                 found.append(_ask("env_dump", "dumping environment may expose secrets"))
@@ -181,6 +185,8 @@ def _git(args: list[str], chain: supply_chain.Chain, hosts: frozenset[str]) -> l
     i, sub = 0, None
     while i < len(args):
         a = args[i]
+        if "$" in a:
+            raise ParseError("cannot resolve git subcommand")
         if a in ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--exec-path"):
             i += 2
         elif a.startswith("-"):
@@ -248,6 +254,8 @@ def _analyze_segment(
     if not name_raw or any(c in name_raw for c in "$`*?[{}()"):
         return None, found + [_deny("dynamic_command", "command name cannot be resolved statically")]
     args = argv[1:]
+    if name in ("export", "unset") and any(a.split("=", 1)[0] == "HOME" for a in args):
+        raise ParseError("cannot track HOME reassignment")
     norm = " ".join([name] + args)
 
     interpreter = name in INTERPRETERS or bool(supply_chain.PYTHON.fullmatch(name))

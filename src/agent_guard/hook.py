@@ -8,7 +8,7 @@ import sys
 
 from . import __version__
 from .engine import Decision, decide_safe
-from .policy import Policy, PolicyError, load, strict_json
+from .policy import MAX_JSON_BYTES, Policy, PolicyError, load, strict_json
 
 
 def render(d: Decision) -> str:
@@ -55,7 +55,9 @@ def main(argv: list[str] | None = None, stdin=None, stdout=None) -> int:
             payload = {"tool_name": "Bash", "tool_input": {"command": ns.bash}}
         else:
             try:
-                payload = strict_json(stdin.read())
+                # Bypass the process locale and stdin's permissive surrogateescape.
+                stream = getattr(stdin, "buffer", stdin)
+                payload = strict_json(stream.read(MAX_JSON_BYTES + 1))
             except ValueError:
                 payload = None
         d = decide_safe(payload, policy)

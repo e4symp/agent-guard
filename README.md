@@ -101,6 +101,8 @@ Other built-ins deny destructive root, home and system-directory operations, dis
 
 ## Threat Model & Non-Goals
 
+See [THREAT_MODEL.md](THREAT_MODEL.md) for the accepted input shapes, parser limits, path comparisons and compatibility notes.
+
 Assume an agent can be steered by prompt injection, an untrusted Skill or a mistaken instruction. The host must route calls through this **pre-execution gate**, protect its configuration, honor the result and show the full request to the reviewer.
 
 - **Static scanning is complementary.** Scan repositories, dependencies, Skills and MCP implementations for malicious code. This hook inspects the visible invocation without opening scripts, resolving packages or fetching URLs.

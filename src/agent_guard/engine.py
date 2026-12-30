@@ -6,7 +6,7 @@ import shlex
 from dataclasses import dataclass
 
 from . import commands, paths, supply_chain
-from .policy import Policy
+from .policy import Policy, validate_json
 
 COMMAND_TOOLS = {"bash", "shell", "run_command", "terminal", "exec", "execute_command", "sh"}
 COMMAND_KEYS = ("command", "cmd", "CommandLine")
@@ -17,6 +17,9 @@ WRITE_TOOLS = {"write", "edit", "multiedit", "notebookedit", "write_file", "edit
 PATH_KEYS = ("file_path", "path", "filePath", "notebook_path", "AbsolutePath", "TargetFile",
              "file", "filename", "directory", "SearchPath", "DirectoryPath", "paths")  # fmt: skip
 MAX_NAME = 200
+_CALL_KEYS = ("toolCall", "tool_call")
+_NAME_KEYS = ("tool_name", "name", "tool")
+_INPUT_KEYS = ("tool_input", "input", "arguments", "args")
 
 
 @dataclass(frozen=True)
@@ -50,27 +53,39 @@ def _strings(value, out: list[str], depth: int = 0) -> None:
             _strings(v, out, depth + 1)
 
 
+def _one_field(obj: dict, aliases: tuple[str, ...]):
+    values = [obj[key] for key in aliases if key in obj]
+    if len(values) != 1:
+        raise ValueError(f"expected one {aliases[0]} field")
+    return values[0]
+
+
 def parse_payload(payload: object) -> tuple[str, dict, str]:
     """Normalise supported PreToolUse shapes; raise ValueError when malformed."""
     if not isinstance(payload, dict) or not payload:
         raise ValueError("payload must be a non-empty JSON object")
+    validate_json(payload)
     call = payload
-    if "toolCall" in payload or "tool_call" in payload:
-        call = payload.get("toolCall", payload.get("tool_call"))
-        if not isinstance(call, dict) or not call:
-            raise ValueError("toolCall must be a non-empty object")
-    name = call.get("tool_name", call.get("name", call.get("tool")))
-    args = call.get("tool_input", call.get("input", call.get("arguments", call.get("args"))))
+    if any(k in payload for k in _CALL_KEYS):
+        if any(k in payload for k in _NAME_KEYS + _INPUT_KEYS):
+            raise ValueError("mixed tool call formats")
+        call = _one_field(payload, _CALL_KEYS)
+        if not isinstance(call, dict) or not call or any(k in call for k in _CALL_KEYS):
+            raise ValueError("expected a single tool call object")
+        if "cwd" in payload and "cwd" in call and payload["cwd"] != call["cwd"]:
+            raise ValueError("conflicting working directories")
+    name = _one_field(call, _NAME_KEYS)
+    args = _one_field(call, _INPUT_KEYS)
     if not isinstance(name, str) or not name.strip() or len(name) > MAX_NAME:
         raise ValueError("missing or invalid tool name")
     if not isinstance(args, dict) or not args:
         raise ValueError("missing or empty tool input")
+    if "cwd" not in payload and "cwd" not in call:
+        return name.strip(), args, os.getcwd()
     cwd = payload.get("cwd", call.get("cwd"))
-    if cwd is not None and (
-        not isinstance(cwd, str) or not os.path.isabs(cwd) or "\x00" in cwd or len(cwd) > 4096
-    ):
+    if not isinstance(cwd, str) or not os.path.isabs(cwd) or len(cwd) > 4096:
         raise ValueError("invalid cwd")
-    return name.strip(), args, cwd or os.getcwd()
+    return name.strip(), args, cwd
 
 
 def _combine(findings: list[commands.Finding], fallback: Decision) -> Decision:
@@ -79,7 +94,9 @@ def _combine(findings: list[commands.Finding], fallback: Decision) -> Decision:
         findings.append(commands.Finding(fallback.action, fallback.code, fallback.reason))
     if not findings:
         return fallback
-    worst = max(findings, key=lambda f: (commands.LEVEL[f.level], f.code != "default_action"))
+    worst = max(findings, key=lambda f: (
+        commands.LEVEL[f.level], f.code != "default_action", f.code != "parse_error"
+    ))
     return Decision(worst.level, worst.code, worst.reason)
 
 
@@ -133,10 +150,16 @@ def decide(payload: object, policy: Policy) -> Decision:
     try:
         if known_path_tool:
             for key in PATH_KEYS + (("pattern",) if lname in ("glob", "find_by_name") else ()):
-                if key in args:
-                    _strings(args[key], found)
-            if write and (not found or not all(s.strip() for s in found)):
-                return _deny("malformed_request", "write tool without a path")
+                if key not in args:
+                    continue
+                values = args[key] if key == "paths" else [args[key]]
+                if not isinstance(values, list) or not values or not all(
+                    isinstance(s, str) and s.strip() for s in values
+                ):
+                    raise ValueError("invalid path field")
+                _strings(values, found)
+            if not found and (write or lname in ("read", "read_file", "view_file", "notebookread")):
+                return _deny("malformed_request", "file tool without a path")
         else:
             _strings(args, found)
     except ValueError as exc:

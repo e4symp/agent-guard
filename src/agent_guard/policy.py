@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
 ACTIONS = ("allow", "ask", "deny")
-MAX_POLICY_BYTES = 1_000_000
+MAX_JSON_BYTES = MAX_POLICY_BYTES = 1_000_000
+MAX_JSON_DEPTH = 32
+MAX_JSON_NODES = 10_000
+MAX_INT_DIGITS = 640  # Also works with Python's smallest configurable integer limit.
+_INT_LIMIT = 10 ** MAX_INT_DIGITS
 _HOST = re.compile(
     r"(?=.{1,253}\Z)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+"
     r"[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?", re.I | re.ASCII
@@ -28,8 +33,54 @@ class PolicyError(Exception):
     pass
 
 
-def strict_json(text: str) -> object:
-    """Reject duplicate keys before one spelling can silently replace another."""
+def validate_json(value: object) -> None:
+    """Check the entire decoded tree, including metadata and direct API inputs."""
+    remaining = MAX_JSON_BYTES
+    nodes = MAX_JSON_NODES
+
+    def check_string(s: str) -> None:
+        nonlocal remaining
+        if not isinstance(s, str) or len(s) > remaining or "\x00" in s:
+            raise ValueError("invalid JSON string")
+        remaining -= len(s.encode("utf-8"))  # Also rejects unpaired surrogates.
+        if remaining < 0:
+            raise ValueError("JSON string budget exceeded")
+
+    def visit(item, depth):
+        nonlocal nodes
+        nodes -= 1
+        if nodes < 0 or (depth >= MAX_JSON_DEPTH and isinstance(item, (list, dict))):
+            raise ValueError("JSON exceeds inspection limits")
+        if isinstance(item, dict):
+            for key, child in item.items():
+                check_string(key)
+                visit(child, depth + 1)
+        elif isinstance(item, list):
+            for child in item:
+                visit(child, depth + 1)
+        elif isinstance(item, str):
+            check_string(item)
+        elif isinstance(item, int):
+            if not -_INT_LIMIT < item < _INT_LIMIT:
+                raise ValueError("JSON integer too large")
+        elif item is not None and not (isinstance(item, float) and math.isfinite(item)):
+            raise ValueError("invalid JSON value")
+
+    visit(value, 0)
+
+
+def strict_json(text: str | bytes) -> object:
+    """Bound wire input and reject ambiguous JSON before schema validation."""
+    if len(text) > MAX_JSON_BYTES or (isinstance(text, str) and len(text.encode("utf-8")) > MAX_JSON_BYTES):
+        raise ValueError("JSON too large")
+    if isinstance(text, bytes):
+        text = text.decode("utf-8")  # json.loads(bytes) would also accept UTF-16/32.
+
+    def integer(token):
+        if len(token.lstrip("-")) > MAX_INT_DIGITS:
+            raise ValueError("JSON integer too large")
+        return int(token)
+
     def unique(pairs):
         result = {}
         for key, value in pairs:
@@ -41,7 +92,12 @@ def strict_json(text: str) -> object:
     def invalid_number(_):
         raise ValueError("invalid JSON number")
 
-    return json.loads(text, object_pairs_hook=unique, parse_constant=invalid_number)
+    try:
+        value = json.loads(text, object_pairs_hook=unique, parse_constant=invalid_number, parse_int=integer)
+    except RecursionError:
+        raise ValueError("JSON nesting too deep") from None
+    validate_json(value)
+    return value
 
 
 @dataclass(frozen=True)
@@ -68,6 +124,10 @@ def _str_list(data: dict, key: str) -> list[str]:
 def from_dict(data: object, source: str | None = None) -> Policy:
     if not isinstance(data, dict):
         raise PolicyError("policy must be a JSON object")
+    try:
+        validate_json(data)
+    except ValueError as exc:
+        raise PolicyError(f"invalid policy: {exc}") from None
     unknown = sorted(set(data) - _KNOWN)
     if unknown:
         raise PolicyError(f"unknown policy field(s): {', '.join(unknown)}")
@@ -107,10 +167,11 @@ def load(path: str | Path) -> Policy:
     try:
         if p.stat().st_size > MAX_POLICY_BYTES:
             raise PolicyError("policy file too large")
-        text = p.read_bytes().decode("utf-8")
+        with p.open("rb") as stream:
+            text = stream.read(MAX_POLICY_BYTES + 1)
     except PolicyError:
         raise
-    except (OSError, UnicodeDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise PolicyError(f"cannot read policy: {type(exc).__name__}") from None
     try:
         data = strict_json(text)

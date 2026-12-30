@@ -1,6 +1,15 @@
 # Changelog
 
-These are draft release notes. Neither entry asserts that a tag or release has been published.
+These are draft release notes. No entry asserts that a tag or release has been published.
+
+## Unreleased — Parser hardening
+
+- Parse each shell group with its own quoting and comment state. Preserve pipeline input through substitutions and distinguish quoted digits from file descriptor prefixes. Reject ambiguous separators, unsupported parameter expressions and unresolved Git subcommands.
+- Check both literal and expanded home paths. Reject unresolved file variables, unsupported home references and explicit changes to `HOME`. Bound brace expansion before allocating more alternatives.
+- Compare protected names using Unicode normalization and case folding. Require physical containment for scoped file access, with directory identity checks for case aliases. Handle literal brackets in the working directory when applying relative glob rules.
+- Bound JSON reads, validate UTF-8 and inspect the complete object including metadata. Reject ambiguous tool fields, malformed file paths, non-finite numbers and excessive nesting.
+
+The policy schema remains at version `1`. Existing allow lists are unchanged. Review [input limits and compatibility](THREAT_MODEL.md) before deployment.
 
 ## v0.2.0 — Supply-chain review and path hardening (draft)
 
